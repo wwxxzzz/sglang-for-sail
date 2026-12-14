@@ -5380,10 +5380,16 @@ class Scheduler(
         # PD prefill: early-send cached prefix KV, overlapping the suffix forward.
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             # A load-back submitted in this build may still be writing pages that a
-            # later request matched as device prefix; don't early-send them (#44070).
+            # later request matched as device prefix; don't early-send them (#44070)
+            # unless guarded by a HiCache H2D completion event.
             load_pending = batch.hicache_consumer_index >= 0
+            load_wait_event = self._record_hicache_prefix_early_send_event(load_pending)
             for req in batch.reqs:
-                self.maybe_send_cached_prefix_chunk(req, allow_send=not load_pending)
+                self.maybe_send_cached_prefix_chunk(
+                    req,
+                    allow_send=(not load_pending) or (load_wait_event is not None),
+                    load_wait_event=load_wait_event,
+                )
 
         # Run forward
         if self.is_generation:

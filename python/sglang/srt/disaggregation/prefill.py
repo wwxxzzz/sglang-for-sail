@@ -1704,8 +1704,39 @@ class SchedulerDisaggregationPrefillMixin:
             if last_batch.batch_size() < last_bs:
                 running_batch.batch_is_full = False
 
+    def _record_hicache_prefix_early_send_event(
+        self: Scheduler, load_pending: bool
+    ) -> Optional[object]:
+        """Record a completion event on the HiCache H2D stream when host-prefix
+        early RDMA send is opted in and a cache-owned load-back is in flight.
+        """
+        if not (
+            envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_HICACHE_PREFIX.get()
+            and envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get()
+            and not self.enable_staging
+            and not self.enable_overlap
+            and self.tree_cache.load_back_is_cache_owned()
+        ):
+            return None
+        cc = getattr(self.tree_cache, "cache_controller", None)
+        l2 = getattr(cc, "l2_transfer_engine", None) if cc is not None else None
+        any_h2d_inflight = load_pending or bool(getattr(cc, "ack_load_queue", None))
+        if not any_h2d_inflight or l2 is None:
+            return None
+        h2d_stream = (
+            self.device_module.current_stream()
+            if getattr(l2, "_h2d_on_current_stream", False)
+            else l2.host_to_device_stream
+        )
+        load_wait_event = self.device_module.Event()
+        load_wait_event.record(h2d_stream)
+        return load_wait_event
+
     def maybe_send_cached_prefix_chunk(
-        self: Scheduler, req: Req, allow_send: bool = True
+        self: Scheduler,
+        req: Req,
+        allow_send: bool = True,
+        load_wait_event: Optional[object] = None,
     ) -> None:
         if not envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get():
             return
@@ -1721,11 +1752,17 @@ class SchedulerDisaggregationPrefillMixin:
         if req.pending_bootstrap or not allow_send:
             return
 
-        # Device-resident prefix only; page-aligned so start_send_idx stays exact.
+        # Device-resident prefix only by default; when gated by a HiCache H2D
+        # load_wait_event, also include cache-owned host-loaded prefix pages up
+        # to cache_protected_len (page-aligned so start_send_idx stays exact).
         cached_end = (
             req.early_send_prefix_end
             if self.enable_staging
-            else req.prefix_len - req.host_hit_length
+            else (
+                min(req.prefix_len, req.kv.cache_protected_len)
+                if load_wait_event is not None
+                else req.prefix_len - req.host_hit_length
+            )
         )
         if cached_end <= req.start_send_idx:
             return
@@ -1734,11 +1771,19 @@ class SchedulerDisaggregationPrefillMixin:
             # not a complete physical DCP page. The regular final send covers
             # the full range; only skip this optional early-send optimization.
             return
-        # Early-send issues the KV read before this step's forward is enqueued,
-        # but under overlap scheduling the PRIOR step's prefill forward may still
-        # be writing these prefix pages on forward_stream. Record a completion
-        # event now so the transfer worker can wait on those writes before the
-        # RDMA read, instead of racing them.
+        # Early-send issues the KV read before this step's forward is enqueued.
+        # For HiCache host-prefix loads, gate the RDMA worker on load_wait_event
+        # and always clear the per-chunk attribute in a finally block in case
+        # send_kv_chunk clamps or skips the send. Under overlap scheduling,
+        # record a completion event on forward_stream so the transfer worker
+        # waits on the prior step's writes before reading source KV.
+        if load_wait_event is not None:
+            req.disagg_kv_sender._early_send_wait_event = load_wait_event
+            try:
+                self.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)
+            finally:
+                req.disagg_kv_sender._early_send_wait_event = None
+            return
         if self.enable_overlap:
             ev = self.device_module.Event()
             ev.record(self.forward_stream)
