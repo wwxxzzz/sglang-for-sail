@@ -437,6 +437,11 @@ def _sail_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
     # kernels also only support a 64-wide rope layout, so configurations
     # with any other qk_rope_head_dim (e.g. 128) keep the bf16 fallback
     # instead of crashing on the first KV write.
+    hf_config = model_config_of(view).hf_config
+    text_config = getattr(hf_config, "text_config", None) or hf_config
+    is_dflash_draft = (
+        str(getattr(view, "speculative_algorithm", None) or "").upper() == "DFLASH"
+    )
     if (
         view.kv_cache_dtype == "fp8_e4m3"
         and get_platform().device_sm == 89
@@ -444,19 +449,23 @@ def _sail_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
         and not getattr(view, "enable_mixed_chunk", False)
         and not getattr(view, "enable_hisparse", False)
         and not getattr(view, "enable_pdmux", False)
-        and getattr(model_config_of(view).hf_config, "qk_rope_head_dim", None) == 64
+        and getattr(text_config, "qk_rope_head_dim", None) == 64
         and view.dsa_prefill_backend in ("flashmla_sparse", "flashmla_sparse_q8")
         and view.dsa_decode_backend == "flashmla_kv"
-        # The draft-flashmla incompatibility below stays in force: SailFlashMLA
-        # rejects fp8 KV, so an exempt target pair must not keep fp8 when the
-        # EAGLE/NextN draft runs flashmla on the inherited pool.
-        and getattr(view, "speculative_draft_attention_backend", None) != "flashmla"
+        # The draft-flashmla incompatibility below stays in force for drafts
+        # that inherit the target KV pool (EAGLE/NextN). DFLASH allocates its
+        # own compute-dtype KV pool on SAIL (see configure_kv_cache_dtype), so
+        # the target may keep fp8_e4m3.
+        and (
+            getattr(view, "speculative_draft_attention_backend", None) != "flashmla"
+            or is_dflash_draft
+        )
     ):
         return {}
     incompatible = []
     if "flashmla" in (prefill_backend, decode_backend):
         incompatible.append("flashmla")
-    if view.speculative_draft_attention_backend == "flashmla":
+    if view.speculative_draft_attention_backend == "flashmla" and not is_dflash_draft:
         incompatible.append("draft flashmla")
     dsa_flashmla = ("flashmla_sparse", "flashmla_kv", "flashmla_auto")
     if "dsa" in (prefill_backend, decode_backend) and (
