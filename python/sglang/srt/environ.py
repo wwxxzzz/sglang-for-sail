@@ -841,6 +841,10 @@ class Envs:
     # advance constrained-decoding grammars early (falling back to the standard
     # post-processing abort path if accept_token raises ValueError).
     SGLANG_PP2_EARLY_SEND_GRAMMAR = EnvBool(False)
+    # In PP disaggregated prefill, let PP rank 0 emit the empty HTTP 200 handoff
+    # response as soon as the request enters the transfer queue instead of waiting
+    # for the multi-slot PP KV-release ring (KV release consensus is unchanged).
+    SGLANG_PP0_EARLY_HTTP_RESPONSE = EnvBool(False)
     SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH = EnvBool(False)
     # Opt-in: keep receiving prefill requests while forward results are pending.
     SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING = EnvBool(False)

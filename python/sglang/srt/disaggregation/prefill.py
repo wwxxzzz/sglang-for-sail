@@ -1118,6 +1118,21 @@ class SchedulerDisaggregationPrefillMixin:
             raise RuntimeError("Prefill result copy must be submitted before polling")
         return state == 2
 
+    @staticmethod
+    def _can_send_pp0_early_http_response(req: Req) -> bool:
+        return (
+            not req.pending_bootstrap
+            and req.bootstrap_host != FAKE_BOOTSTRAP_HOST
+            and req.beam_group is None
+            and not req.return_logprob
+            and not req.return_routed_experts
+            and not req.return_hidden_states
+            and not req.return_indexer_topk
+            and not req.return_sampling_mask
+            and not req.finished()
+            and not req.finished_output
+        )
+
     def process_batch_result_disagg_prefill(
         self: Scheduler,
         batch: ScheduleBatch,
@@ -1159,6 +1174,12 @@ class SchedulerDisaggregationPrefillMixin:
 
         logprob_pt = 0
         aborted_reqs: List[Req] = []
+        early_http_reqs: List[Req] = []
+        early_http_enabled = (
+            envs.SGLANG_PP0_EARLY_HTTP_RESPONSE.get()
+            and get_parallel().pp_size > 1
+            and self.pp_group.is_first_rank
+        )
         assert batch.spec_info is result.next_draft_input
         draft_input = result.next_draft_input
         draft_hidden_states_cpu = None
@@ -1306,6 +1327,14 @@ class SchedulerDisaggregationPrefillMixin:
                     self.send_kv_chunk(req, last_chunk=True)
                 if not early_kv_sent:
                     req.time_stats.set_prefill_transfer_queue_entry_time()
+                if early_http_enabled and self._can_send_pp0_early_http_response(req):
+                    # Unblock the PD proxy/gateway on PP0 without waiting for the
+                    # multi-slot PP KV-release consensus ring; KV release itself
+                    # remains gated on full PP consensus and skips re-streaming
+                    # once req.finished_output is set.
+                    req.finish_outside_step(FINISH_LENGTH(length=0))
+                    req.time_stats.set_completion_time()
+                    early_http_reqs.append(req)
 
             else:
                 # being chunked reqs' prefill is not finished
@@ -1365,6 +1394,12 @@ class SchedulerDisaggregationPrefillMixin:
             self.output_streamer.stream_output(
                 aborted_reqs,
                 any(req.return_logprob for req in aborted_reqs),
+            )
+        if early_http_reqs:
+            self.output_streamer.stream_output(
+                early_http_reqs,
+                False,
+                None,
             )
 
         can_run_cuda_graph = result.can_run_cuda_graph
